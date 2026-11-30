@@ -87,6 +87,7 @@
 #include <llvm/Transforms/Utils/Mem2Reg.h>
 #include <llvm/Transforms/Vectorize/LoadStoreVectorizer.h>
 #include <llvm/Transforms/Vectorize/SLPVectorizer.h>
+#include <llvm/Transforms/Vectorize/VectorCombine.h>
 
 #ifdef ISPC_XE_ENABLED
 #include <llvm/GenXIntrinsics/GenXSPIRVWriterAdaptor.h>
@@ -683,6 +684,12 @@ void ispc::Optimize(llvm::Module *module, int optLevel) {
         optPM.addModulePass(RemovePersistentFuncsPass());
         optPM.addModulePass(llvm::GlobalDCEPass());
         optPM.addModulePass(llvm::ConstantMergePass());
+        if (g->target->getArch() == Arch::x86_64) {
+            optPM.initFunctionPassManager();
+            optPM.addFunctionPass(llvm::VectorCombinePass(/*TryEarlyFoldsOnly=*/true));
+            optPM.addFunctionPass(llvm::DCEPass());
+            optPM.commitFunctionToModulePassManager();
+        }
 #ifdef ISPC_XE_ENABLED
         if (g->target->isXeTarget()) {
             optPM.initFunctionPassManager();
