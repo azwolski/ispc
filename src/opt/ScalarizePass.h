@@ -16,16 +16,12 @@ namespace ispc {
 // it can be replaced with a scalar operation with the following broadcast.
 // This can help to reduce the number of vector operations and reduce the
 // amount of used vector registers. It is especially useful for XE targets
-// where such pattern happen often. Although, it can be useful for CPU targets
-// as well. This currently covering binary operations with such values.
-// More details can be found in the test/lit-tests/scalarize.ll file.
+// where this pattern occurs often. On x86-64 the pass also replaces vector
+// extensions feeding scalar addresses with cheaper scalar extensions.
 
 struct ScalarizePass : public llvm::PassInfoMixin<ScalarizePass> {
 
     llvm::PreservedAnalyses run(llvm::Function &F, llvm::FunctionAnalysisManager &FAM);
-
-  private:
-    bool matchAndReplace(llvm::BasicBlock &BB);
 };
 
 } // namespace ispc

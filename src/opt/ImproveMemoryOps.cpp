@@ -553,15 +553,39 @@ static std::optional<MemoryPlan> lPlanBasedForm(const MemoryAccess &access) {
     }
     llvm::CallInst *callInst = access.call;
     const bool isGather = access.kind() == MemoryOpKind::Gather;
-    // The target's preference selects the base-offsets form, or the factored
-    // form that the emulated implementations take; the offset width stays
-    // that of the addresses unless the offsets are narrowed below.
-    const bool native = isGather ? g->target->useGather() : g->target->useScatter();
+    llvm::Module *M = callInst->getModule();
     MemoryOpKey replacement = access.op->key;
+    bool native = isGather ? g->target->useGather() : g->target->useScatter();
+    if (native) {
+        auto delegatesToFactored = [&](unsigned offsetBits) {
+            MemoryOpKey key = replacement;
+            key.offsetBits = offsetBits;
+            key.flavor = MemoryOpFlavor::Lowered;
+            key.form = MemoryOpForm::BaseOffsets;
+            const llvm::Function *based = GetMemoryOpFunction(M, key);
+            key.form = MemoryOpForm::Factored;
+            const llvm::Function *factored = GetMemoryOpFunction(M, key);
+            if (!based || !factored || based->size() != 1) {
+                return false;
+            }
+            const auto *ret = llvm::dyn_cast<llvm::ReturnInst>(based->front().getTerminator());
+            if (!ret) {
+                return false;
+            }
+            const auto *forward =
+                llvm::dyn_cast_or_null<llvm::CallInst>(isGather ? ret->getReturnValue() : ret->getPrevNode());
+            return forward && forward->getCalledFunction() == factored &&
+                   llvm::none_of(based->front(), [&](const llvm::Instruction &inst) {
+                       return &inst != forward && (inst.mayHaveSideEffects() || llvm::isa<llvm::CallBase>(inst));
+                   });
+        };
+        // Keep the scale and lane deltas separate when the builtin already delegates to the factored form.
+        native = !(delegatesToFactored(replacement.offsetBits) &&
+                   (!g->opt.force32BitAddressing || replacement.offsetBits == 32 || delegatesToFactored(32)));
+    }
     replacement.form = native ? MemoryOpForm::BaseOffsets : MemoryOpForm::Factored;
     MemoryOpKey narrowed = replacement;
     narrowed.offsetBits = 32;
-    llvm::Module *M = callInst->getModule();
     llvm::Function *gatherScatterFunc = GetMemoryOpFunction(M, replacement);
     if (gatherScatterFunc == nullptr || (g->opt.force32BitAddressing && GetMemoryOpFunction(M, narrowed) == nullptr)) {
         // The replacement function this conversion may select is not

@@ -44,8 +44,8 @@ float backward(uniform float a[], uniform int n) {
 // FACT:      memory-plan: GatherCoalesce@{{[0-9]+}} [[IDX]] [[IPOS]][[@LINE+5]]:[[ICOL]] [[IDX]]:1#0 __pseudo_gather_factored_base_offsets32_float -> keep: mask
 // NAT:       memory-plan: ImproveMemoryOps@[[STAGE1:[0-9]+]] [[IDX:indexed___[^ ]*]] [[IPOS:[^ ]*dump-memory-plans.ispc:]][[@LINE+4]]:[[ICOL:[0-9]+]] [[IDX]]:1#0 __pseudo_gather64_float -> gs-to-based: based __pseudo_gather_base_offsets32_float scale=1 offsets=i32{{$}}
 // NAT-NEXT:  memory-plan: ImproveMemoryOps@[[STAGE1]] [[IDX]] [[IPOS]][[@LINE+3]]:[[ICOL]] [[IDX]]:1#1 __pseudo_gather_base_offsets32_float -> keep
-// NAT:       memory-plan: ImproveMemoryOps@{{[0-9]+}} [[IDX]] [[IPOS]][[@LINE+2]]:[[ICOL]] [[IDX]]:1#0 __pseudo_gather_base_offsets32_float -> keep
-// NAT:       memory-plan: GatherCoalesce@{{[0-9]+}} [[IDX]] [[IPOS]][[@LINE+1]]:[[ICOL]] [[IDX]]:1#0 __pseudo_gather_base_offsets32_float -> keep: not a factored gather
+// NAT-DAG:   memory-plan: ImproveMemoryOps@{{[0-9]+}} [[IDX]] [[IPOS]][[@LINE+2]]:[[ICOL]] [[IDX]]:1#0 __pseudo_gather_base_offsets32_float -> keep
+// NAT-DAG:   memory-plan: GatherCoalesce@{{[0-9]+}} [[IDX]] [[IPOS]][[@LINE+1]]:[[ICOL]] [[IDX]]:1#0 __pseudo_gather_base_offsets32_float -> keep: not a factored gather
 float indexed(uniform float a[], int i) { return a[i]; }
 
 // Two factored gathers with the same uniform offsets and constant lane
@@ -61,3 +61,8 @@ float aos(uniform float a[], uniform int u) {
     unmasked { r = a[u * 8 + 2 * programIndex] + a[u * 8 + 2 * programIndex + 1]; }
     return r;
 }
+
+// AVX2 uses hardware gathers for float, but its byte builtin forwards to the
+// factored implementation.
+// NAT-DAG: memory-plan: ImproveMemoryOps@{{[0-9]+}} indexed_byte___{{[^ ]+}} {{.*}} __pseudo_gather64_i8 -> gs-to-based: based __pseudo_gather_factored_base_offsets32_i8 scale=1 offsets=i32 delta=expr
+int8 indexed_byte(uniform int8 a[], int i) { return a[i]; }
