@@ -61,3 +61,9 @@ float aos(uniform float a[], uniform int u) {
     unmasked { r = a[u * 8 + 2 * programIndex] + a[u * 8 + 2 * programIndex + 1]; }
     return r;
 }
+
+// CPU targets only have native gather instructions for 32-bit and 64-bit
+// elements, so a byte gather uses the factored form even on AVX2.
+// CHECK:     memory-plan: ImproveMemoryOps@{{[0-9]+}} [[IB:indexed_byte___[^ ]*]] {{[^ ]+}} [[IB]]:1#0 __pseudo_gather_factored_base_offsets32_i8 -> keep
+// CHECK:     memory-plan: GatherCoalesce@{{[0-9]+}} [[IB]] {{[^ ]+}} [[IB]]:1#0 __pseudo_gather_factored_base_offsets32_i8 -> keep: element type
+int8 indexed_byte(uniform int8 a[], int i) { return a[i]; }
