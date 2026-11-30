@@ -1,0 +1,130 @@
+# Commute integer extensions with constant extracts used as scalar address
+# indices on x86-64 so instruction selection can use extending loads.
+
+diff --git a/llvm/lib/Transforms/Vectorize/VectorCombine.cpp b/llvm/lib/Transforms/Vectorize/VectorCombine.cpp
+index a1dc1b4..71abc95 100644
+--- a/llvm/lib/Transforms/Vectorize/VectorCombine.cpp
++++ b/llvm/lib/Transforms/Vectorize/VectorCombine.cpp
+@@ -136,6 +136,7 @@ private:
+   bool scalarizeLoadExtract(LoadInst *LI, VectorType *VecTy, Value *Ptr);
+   bool scalarizeLoadBitcast(LoadInst *LI, VectorType *VecTy, Value *Ptr);
+   bool scalarizeExtExtract(Instruction &I);
++  bool scalarizeAddressExtracts(CastInst &Ext);
+   bool foldConcatOfBoolMasks(Instruction &I);
+   bool foldPermuteOfBinops(Instruction &I);
+   bool foldShuffleOfBinops(Instruction &I);
+@@ -2232,6 +2233,58 @@ bool VectorCombine::scalarizeLoadBitcast(LoadInst *LI, VectorType *VecTy,
+   return true;
+ }
+
++// Narrow the extracted lanes so instruction selection can use extending loads.
++bool VectorCombine::scalarizeAddressExtracts(CastInst &Ext) {
++  auto *Load = dyn_cast<LoadInst>(Ext.getOperand(0));
++  auto *DstTy = dyn_cast<FixedVectorType>(Ext.getType());
++  if (!Load || !Load->isSimple() || !Load->hasOneUse() || !DstTy ||
++      !DstTy->getElementType()->isIntegerTy(64) ||
++      Ext.getModule()->getTargetTriple().getArch() != Triple::x86_64)
++    return false;
++
++  auto *SrcTy = cast<FixedVectorType>(Load->getType());
++  Type *EltTy = SrcTy->getElementType();
++  if (!EltTy->isIntegerTy(8) && !EltTy->isIntegerTy(16) &&
++      !EltTy->isIntegerTy(32))
++    return false;
++
++  auto LoadCost = [&](Type *Ty) {
++    return TTI.getMemoryOpCost(Instruction::Load, Ty, Load->getAlign(),
++                               Load->getPointerAddressSpace(), CostKind);
++  };
++  InstructionCost VectorCost =
++      LoadCost(SrcTy) + TTI.getCastInstrCost(Ext.getOpcode(), DstTy, SrcTy,
++                                             TTI::CastContextHint::Normal,
++                                             CostKind, &Ext);
++  for (User *U : Ext.users()) {
++    auto *Extract = dyn_cast<ExtractElementInst>(U);
++    auto *Lane =
++        Extract ? dyn_cast<ConstantInt>(Extract->getIndexOperand()) : nullptr;
++    if (!Lane || Lane->getValue().uge(DstTy->getNumElements()) ||
++        Extract->getParent() != Load->getParent() || Extract->use_empty() ||
++        !all_of(Extract->users(),
++                [](User *Use) { return isa<GetElementPtrInst>(Use); }))
++      return false;
++    VectorCost += TTI.getVectorInstrCost(Instruction::ExtractElement, DstTy,
++                                         CostKind, Lane->getZExtValue());
++  }
++  if (Ext.use_empty() || Ext.getNumUses() * LoadCost(EltTy) >= VectorCost)
++    return false;
++
++  Worklist.push(&Ext);
++  for (User *U : Ext.users()) {
++    auto *Extract = cast<ExtractElementInst>(U);
++    Builder.SetInsertPoint(Extract);
++    Value *Lane =
++        Builder.CreateExtractElement(Load, Extract->getIndexOperand());
++    auto *NewExt = cast<Instruction>(
++        Builder.CreateCast(Ext.getOpcode(), Lane, Extract->getType()));
++    NewExt->copyIRFlags(&Ext);
++    replaceValue(*Extract, *NewExt, false);
++  }
++  return true;
++}
++
+ bool VectorCombine::scalarizeExtExtract(Instruction &I) {
+   if (!TTI.allowVectorElementIndexingUsingGEP())
+     return false;
+@@ -6441,6 +6494,9 @@ bool VectorCombine::run() {
+         return true;
+       if (scalarizeLoad(I))
+         return true;
++      if (isa<ZExtInst, SExtInst>(I) &&
++          scalarizeAddressExtracts(cast<CastInst>(I)))
++        return true;
+       if (scalarizeExtExtract(I))
+         return true;
+       if (scalarizeVPIntrinsic(I))
+diff --git a/llvm/test/Transforms/VectorCombine/X86/scalar-address-extensions.ll b/llvm/test/Transforms/VectorCombine/X86/scalar-address-extensions.ll
+new file mode 100644
+index 0000000..4f4ec48
+--- /dev/null
++++ b/llvm/test/Transforms/VectorCombine/X86/scalar-address-extensions.ll
+@@ -0,0 +1,40 @@
++; RUN: opt -S -passes=vector-combine,dce,verify -mtriple=x86_64-unknown-linux-gnu -mcpu=novalake < %s | FileCheck %s
++
++; Only the extracted lanes of the vector extension feed scalar addresses.
++define i8 @exclusive_load(ptr %indices, ptr %data) {
++; CHECK-LABEL: define i8 @exclusive_load(
++; CHECK: [[L0:%.*]] = extractelement <8 x i32> %idx, i32 0
++; CHECK-NEXT: [[O0:%.*]] = zext i32 [[L0]] to i64
++; CHECK-NEXT: getelementptr i8, ptr %data, i64 [[O0]]
++; CHECK: [[L7:%.*]] = extractelement <8 x i32> %idx, i32 7
++; CHECK-NEXT: [[O7:%.*]] = zext i32 [[L7]] to i64
++; CHECK-NEXT: getelementptr i8, ptr %data, i64 [[O7]]
++  %idx = load <8 x i32>, ptr %indices, align 4
++  %wide = zext <8 x i32> %idx to <8 x i64>
++  %x = extractelement <8 x i64> %wide, i32 0
++  %a = getelementptr i8, ptr %data, i64 %x
++  %v = load i8, ptr %a, align 1
++  %y = extractelement <8 x i64> %wide, i32 7
++  %b = getelementptr i8, ptr %data, i64 %y
++  %w = load i8, ptr %b, align 1
++  %result = xor i8 %v, %w
++  ret i8 %result
++}
++
++; Keeping a vector use of the loaded indices can prevent eliminating the load.
++define i8 @shared_load(ptr %indices, ptr %data, ptr %saved) {
++; CHECK-LABEL: define i8 @shared_load(
++; CHECK: store <8 x i32> %idx, ptr %saved
++; CHECK: %wide = zext <8 x i32> %idx to <8 x i64>
++  %idx = load <8 x i32>, ptr %indices, align 4
++  store <8 x i32> %idx, ptr %saved, align 4
++  %wide = zext <8 x i32> %idx to <8 x i64>
++  %x = extractelement <8 x i64> %wide, i32 0
++  %a = getelementptr i8, ptr %data, i64 %x
++  %v = load i8, ptr %a, align 1
++  %y = extractelement <8 x i64> %wide, i32 7
++  %b = getelementptr i8, ptr %data, i64 %y
++  %w = load i8, ptr %b, align 1
++  %result = xor i8 %v, %w
++  ret i8 %result
++}
