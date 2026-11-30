@@ -38,6 +38,41 @@ define i8 @plain_zext(ptr %base, i32 %base_index) {
   ret i8 %byte
 }
 
+; With %base_index = 0xffffffff, lane 5 must address %base itself.
+; NVL-LABEL: define i8 @wrapping_add(
+; NVL: [[SUM:%.*]] = add i32 %base_index, 1
+; NVL-NEXT: [[SUM_WIDE:%.*]] = zext i32 [[SUM]] to i64
+; NVL-NEXT: %address = getelementptr i8, ptr %base, i64 [[SUM_WIDE]]
+define i8 @wrapping_add(ptr %base, i32 %base_index) {
+  %seed = insertelement <8 x i32> poison, i32 %base_index, i64 0
+  %splat = shufflevector <8 x i32> %seed, <8 x i32> poison, <8 x i32> zeroinitializer
+  %offsets = add <8 x i32> %splat, <i32 0, i32 0, i32 0, i32 0, i32 1, i32 1, i32 1, i32 1>
+  %wide = zext <8 x i32> %offsets to <8 x i64>
+  %lane = extractelement <8 x i64> %wide, i64 5
+  %address = getelementptr i8, ptr %base, i64 %lane
+  %byte = load i8, ptr %address, align 1
+  ret i8 %byte
+}
+
+; NVL-LABEL: define i8 @shared_widening(
+; NVL: %offsets = or disjoint <8 x i32> %splat,
+; NVL-NEXT: %wide = zext <8 x i32> %offsets to <8 x i64>
+; NVL-NEXT: store <8 x i64> %wide, ptr %out
+; NVL-NEXT: [[SHARED_OFFSET:%.*]] = or disjoint i32 %base_index, 4
+; NVL-NEXT: [[SHARED_WIDE:%.*]] = zext i32 [[SHARED_OFFSET]] to i64
+; NVL-NEXT: %address = getelementptr i8, ptr %base, i64 [[SHARED_WIDE]]
+define i8 @shared_widening(ptr %base, ptr %out, i32 %base_index) {
+  %seed = insertelement <8 x i32> poison, i32 %base_index, i64 0
+  %splat = shufflevector <8 x i32> %seed, <8 x i32> poison, <8 x i32> zeroinitializer
+  %offsets = or disjoint <8 x i32> %splat, <i32 0, i32 0, i32 0, i32 0, i32 4, i32 4, i32 4, i32 4>
+  %wide = zext <8 x i32> %offsets to <8 x i64>
+  store <8 x i64> %wide, ptr %out, align 8
+  %lane = extractelement <8 x i64> %wide, i64 5
+  %address = getelementptr i8, ptr %base, i64 %lane
+  %byte = load i8, ptr %address, align 1
+  ret i8 %byte
+}
+
 ; NVL-LABEL: define i8 @masked(
 ; NVL: %lane = extractelement <8 x i64> %wide, i64 5
 define i8 @masked(ptr %base, i32 %base_index, <8 x i1> %mask) {
