@@ -1,0 +1,241 @@
+# Emulated narrow gathers and scatters on X86 load a <W x i32> index vector,
+# widen it to <W x i64>, and extract constant lanes into scalar GEPs. That
+# blocks SelectionDAG from folding extractelement(load) into scalar loads and
+# forces vector sign/zero extension plus vector-to-GPR extracts (expensive on
+# AVX10.2 / Nova Lake and wider AVX-512 / AVX2 targets).
+#
+# Sink vector zext/sext past constant-lane extractelements feeding scalar GEPs
+# in CodeGenPrepare when scalar extending loads are legal and cheaper according
+# to TTI. Temporary local backport for LLVM 23.1 until landed upstream in LLVM.
+
+diff --git a/llvm/lib/CodeGen/CodeGenPrepare.cpp b/llvm/lib/CodeGen/CodeGenPrepare.cpp
+index 9d3f18c..e27eddb 100644
+--- a/llvm/lib/CodeGen/CodeGenPrepare.cpp
++++ b/llvm/lib/CodeGen/CodeGenPrepare.cpp
+@@ -428,6 +428,7 @@ private:
+                                ModifyDT &ModifiedDT);
+   bool optimizeInlineAsmInst(CallInst *CS);
+   bool optimizeCallInst(CallInst *CI, ModifyDT &ModifiedDT);
++  bool scalarizeAddressExtracts(CastInst &Ext);
+   bool optimizeExt(Instruction *&I);
+   bool optimizeExtUses(Instruction *I);
+   bool optimizeLoadExt(LoadInst *Load);
+@@ -7166,6 +7167,94 @@ bool CodeGenPrepare::canFormExtLd(
+   return TLI->isExtLoad(LI, Inst, *DL);
+ }
+ 
++/// Sink vector integer extensions past constant lane extracts feeding scalar
++/// GEPs when the target prefers SelectionDAG load scalarization and supports
++/// scalar extending loads.
++bool CodeGenPrepare::scalarizeAddressExtracts(CastInst &Ext) {
++  assert((isa<SExtInst>(Ext) || isa<ZExtInst>(Ext)) &&
++         "Expected integer extension");
++  auto *DstTy = dyn_cast<FixedVectorType>(Ext.getType());
++  if (!DstTy || Ext.use_empty() || !TTI->allowVectorElementIndexingUsingGEP())
++    return false;
++
++  auto *Load = dyn_cast<LoadInst>(Ext.getOperand(0));
++  if (!Load || !Load->isSimple() || !Load->hasOneUse() ||
++      Load->getParent() != Ext.getParent())
++    return false;
++
++  auto *SrcTy = cast<FixedVectorType>(Load->getType());
++  Type *EltTy = SrcTy->getElementType();
++  Type *DstEltTy = DstTy->getElementType();
++  EVT SrcVT = TLI->getValueType(*DL, EltTy, /*AllowUnknown=*/true);
++  EVT DstVT = TLI->getValueType(*DL, DstEltTy, /*AllowUnknown=*/true);
++  if (!SrcVT.isSimple() || !DstVT.isSimple() || !SrcVT.isByteSized() ||
++      !TLI->isTypeLegal(DstVT))
++    return false;
++
++  const Align EltAlign =
++      commonAlignment(Load->getAlign(), SrcVT.getStoreSize());
++  unsigned ExtOpc = isa<SExtInst>(Ext) ? ISD::SEXTLOAD : ISD::ZEXTLOAD;
++  if (!TLI->isLoadLegal(DstVT, SrcVT, EltAlign, Load->getPointerAddressSpace(),
++                        ExtOpc, /*IsNonTemporal=*/false))
++    return false;
++
++  BasicBlock *BB = Ext.getParent();
++  TargetTransformInfo::TargetCostKind CostKind =
++      (OptSize || llvm::shouldOptimizeForSize(BB, PSI, BFI))
++          ? TargetTransformInfo::TCK_CodeSize
++          : TargetTransformInfo::TCK_RecipThroughput;
++  const auto LoadCost = [&](Type *Ty, Align Alignment) {
++    return TTI->getMemoryOpCost(Instruction::Load, Ty, Alignment,
++                                Load->getPointerAddressSpace(), CostKind);
++  };
++  InstructionCost VectorCost =
++      LoadCost(SrcTy, Load->getAlign()) +
++      TTI->getCastInstrCost(Ext.getOpcode(), DstTy, SrcTy,
++                            TargetTransformInfo::CastContextHint::Normal,
++                            CostKind, &Ext);
++  for (User *U : Ext.users()) {
++    auto *Extract = dyn_cast<ExtractElementInst>(U);
++    auto *Lane =
++        Extract ? dyn_cast<ConstantInt>(Extract->getIndexOperand()) : nullptr;
++    if (!Lane || Lane->getValue().uge(DstTy->getNumElements()) ||
++        Extract->getParent() != BB || Extract->use_empty() ||
++        !all_of(Extract->users(), [&](User *Use) {
++          const auto *GEP = dyn_cast<GetElementPtrInst>(Use);
++          return GEP && !GEP->getType()->isVectorTy() &&
++                 DL->getIndexTypeSizeInBits(GEP->getType()) ==
++                     DstVT.getSizeInBits();
++        }))
++      return false;
++    VectorCost += TTI->getVectorInstrCost(Instruction::ExtractElement, DstTy,
++                                          CostKind, Lane->getZExtValue());
++  }
++  InstructionCost ScalarCost = Ext.getNumUses() * LoadCost(EltTy, EltAlign);
++  if (!VectorCost.isValid() || !ScalarCost.isValid() ||
++      ScalarCost >= VectorCost)
++    return false;
++
++  for (User *U : make_early_inc_range(Ext.users())) {
++    auto *Extract = cast<ExtractElementInst>(U);
++    IRBuilder<> Builder(Extract);
++    Value *Lane =
++        Builder.CreateExtractElement(Load, Extract->getIndexOperand());
++    if (auto *LaneInst = dyn_cast<Instruction>(Lane))
++      InsertedInsts.insert(LaneInst);
++    auto *NewExt = cast<Instruction>(
++        Builder.CreateCast(Ext.getOpcode(), Lane, Extract->getType()));
++    NewExt->copyIRFlags(&Ext);
++    InsertedInsts.insert(NewExt);
++    replaceAllUsesWith(Extract, NewExt, FreshBBs, IsHugeFunc);
++    if (CurInstIterator != BB->end() && &*CurInstIterator == Extract)
++      CurInstIterator = std::next(Extract->getIterator());
++    removeAllAssertingVHReferences(Extract);
++    Extract->eraseFromParent();
++  }
++  removeAllAssertingVHReferences(&Ext);
++  Ext.eraseFromParent();
++  return true;
++}
++
+ /// Move a zext or sext fed by a load into the same basic block as the load,
+ /// unless conditions are unfavorable. This allows SelectionDAG to fold the
+ /// extend into the load.
+@@ -8943,6 +9032,9 @@ bool CodeGenPrepare::optimizeInst(Instruction *I, ModifyDT &ModifiedDT) {
+       return true;
+ 
+     if (isa<ZExtInst>(I) || isa<SExtInst>(I)) {
++      if (scalarizeAddressExtracts(*CI))
++        return true;
++
+       /// Sink a zext or sext into its user blocks if the target type doesn't
+       /// fit in one register
+       if (TLI->getTypeAction(CI->getContext(),
+diff --git a/llvm/test/Transforms/CodeGenPrepare/X86/scalar-address-extensions.ll b/llvm/test/Transforms/CodeGenPrepare/X86/scalar-address-extensions.ll
+new file mode 100644
+index 0000000..646053d
+--- /dev/null
++++ b/llvm/test/Transforms/CodeGenPrepare/X86/scalar-address-extensions.ll
+@@ -0,0 +1,108 @@
++; RUN: opt -S -passes='require<profile-summary>,function(codegenprepare)' -mtriple=x86_64-unknown-linux-gnu -mcpu=novalake < %s | FileCheck %s
++
++; Unsigned index vector load where every lane extract feeds a scalar GEP.
++define i8 @exclusive_load(ptr %indices, ptr %data) {
++; CHECK-LABEL: define i8 @exclusive_load(
++; CHECK-NOT: <8 x i64>
++; CHECK: [[L0:%.*]] = extractelement <8 x i32> %idx, i32 0
++; CHECK-NEXT: [[O0:%.*]] = zext nneg i32 [[L0]] to i64
++; CHECK-NEXT: getelementptr i8, ptr %data, i64 [[O0]]
++; CHECK: [[L7:%.*]] = extractelement <8 x i32> %idx, i32 7
++; CHECK-NEXT: [[O7:%.*]] = zext nneg i32 [[L7]] to i64
++; CHECK-NEXT: getelementptr i8, ptr %data, i64 [[O7]]
++  %idx = load <8 x i32>, ptr %indices, align 4
++  %wide = zext nneg <8 x i32> %idx to <8 x i64>
++  %x = extractelement <8 x i64> %wide, i32 0
++  %a = getelementptr i8, ptr %data, i64 %x
++  %v = load i8, ptr %a, align 1
++  %y = extractelement <8 x i64> %wide, i32 7
++  %b = getelementptr i8, ptr %data, i64 %y
++  %w = load i8, ptr %b, align 1
++  %result = xor i8 %v, %w
++  ret i8 %result
++}
++
++; Signed index vector load feeding a halfword store address.
++define void @sext_halfword_store(ptr %indices, ptr %base) {
++; CHECK-LABEL: define void @sext_halfword_store(
++; CHECK-NOT: <8 x i64>
++; CHECK: [[L:%.*]] = extractelement <8 x i32> %idx, i32 7
++; CHECK-NEXT: [[O:%.*]] = sext i32 [[L]] to i64
++; CHECK-NEXT: [[PTR:%.*]] = getelementptr i16, ptr %base, i64 [[O]]
++; CHECK-NEXT: store i16 0, ptr [[PTR]], align 2
++  %idx = load <8 x i32>, ptr %indices, align 4
++  %wide = sext <8 x i32> %idx to <8 x i64>
++  %lane = extractelement <8 x i64> %wide, i32 7
++  %ptr = getelementptr i16, ptr %base, i64 %lane
++  store i16 0, ptr %ptr, align 2
++  ret void
++}
++
++; Keeping a vector use of the loaded indices prevents eliminating the load.
++define i8 @shared_load(ptr %indices, ptr %data, ptr %saved) {
++; CHECK-LABEL: define i8 @shared_load(
++; CHECK: store <8 x i32> %idx, ptr %saved
++; CHECK: %wide = zext <8 x i32> %idx to <8 x i64>
++  %idx = load <8 x i32>, ptr %indices, align 4
++  store <8 x i32> %idx, ptr %saved, align 4
++  %wide = zext <8 x i32> %idx to <8 x i64>
++  %x = extractelement <8 x i64> %wide, i32 0
++  %a = getelementptr i8, ptr %data, i64 %x
++  %v = load i8, ptr %a, align 1
++  %y = extractelement <8 x i64> %wide, i32 7
++  %b = getelementptr i8, ptr %data, i64 %y
++  %w = load i8, ptr %b, align 1
++  %result = xor i8 %v, %w
++  ret i8 %result
++}
++
++; Do not scalarize when an extracted offset feeds a vector GEP.
++define <8 x ptr> @vector_gep(ptr %indices, <8 x ptr> %ptrs) {
++; CHECK-LABEL: define <8 x ptr> @vector_gep(
++; CHECK: %wide = zext <8 x i32> %idx to <8 x i64>
++; CHECK-NEXT: %x = extractelement <8 x i64> %wide, i32 0
++  %idx = load <8 x i32>, ptr %indices, align 4
++  %wide = zext <8 x i32> %idx to <8 x i64>
++  %x = extractelement <8 x i64> %wide, i32 0
++  %gep = getelementptr i8, <8 x ptr> %ptrs, i64 %x
++  ret <8 x ptr> %gep
++}
++
++; Do not scalarize when an extracted lane also feeds non-address arithmetic.
++define i64 @non_gep_use(ptr %indices, ptr %data) {
++; CHECK-LABEL: define i64 @non_gep_use(
++; CHECK: %wide = zext <8 x i32> %idx to <8 x i64>
++; CHECK-NEXT: %x = extractelement <8 x i64> %wide, i32 3
++  %idx = load <8 x i32>, ptr %indices, align 4
++  %wide = zext <8 x i32> %idx to <8 x i64>
++  %x = extractelement <8 x i64> %wide, i32 3
++  %a = getelementptr i8, ptr %data, i64 %x
++  %v = load i8, ptr %a, align 1
++  %vz = zext i8 %v to i64
++  %sum = add i64 %vz, %x
++  ret i64 %sum
++}
++
++; Do not scalarize across basic blocks where SelectionDAG cannot fold the load.
++define i8 @cross_block_extract(ptr %indices, ptr %data, i1 %cond) {
++; CHECK-LABEL: define i8 @cross_block_extract(
++; CHECK: %wide = zext <8 x i32> %idx to <8 x i64>
++; CHECK: then:
++; CHECK-NEXT: %y = extractelement <8 x i64> %wide, i32 7
++  %idx = load <8 x i32>, ptr %indices, align 4
++  %wide = zext <8 x i32> %idx to <8 x i64>
++  %x = extractelement <8 x i64> %wide, i32 0
++  %a = getelementptr i8, ptr %data, i64 %x
++  %v = load i8, ptr %a, align 1
++  br i1 %cond, label %then, label %exit
++
++then:
++  %y = extractelement <8 x i64> %wide, i32 7
++  %b = getelementptr i8, ptr %data, i64 %y
++  %w = load i8, ptr %b, align 1
++  %sum = add i8 %v, %w
++  ret i8 %sum
++
++exit:
++  ret i8 %v
++}
