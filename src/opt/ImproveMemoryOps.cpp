@@ -10,6 +10,7 @@
 
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/VectorUtils.h>
+#include <llvm/IR/InstIterator.h>
 
 namespace ispc {
 
@@ -553,15 +554,30 @@ static std::optional<MemoryPlan> lPlanBasedForm(const MemoryAccess &access) {
     }
     llvm::CallInst *callInst = access.call;
     const bool isGather = access.kind() == MemoryOpKind::Gather;
-    // The target's preference selects the base-offsets form, or the factored
-    // form that the emulated implementations take; the offset width stays
-    // that of the addresses unless the offsets are narrowed below.
-    const bool native = isGather ? g->target->useGather() : g->target->useScatter();
+    llvm::Module *M = callInst->getModule();
     MemoryOpKey replacement = access.op->key;
+    bool native = isGather ? g->target->useGather() : g->target->useScatter();
+    if (native) {
+        auto delegatesToFactored = [&](unsigned offsetBits) {
+            MemoryOpKey key = replacement;
+            key.offsetBits = offsetBits;
+            key.flavor = MemoryOpFlavor::Lowered;
+            key.form = MemoryOpForm::BaseOffsets;
+            const llvm::Function *based = GetMemoryOpFunction(M, key);
+            key.form = MemoryOpForm::Factored;
+            const llvm::Function *factored = GetMemoryOpFunction(M, key);
+            return based && factored && llvm::any_of(llvm::instructions(based), [&](const llvm::Instruction &inst) {
+                       const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+                       return call && call->getCalledFunction() == factored;
+                   });
+        };
+        // Keep the scale and lane deltas separate when the builtin already delegates to the factored form.
+        native =
+            !(delegatesToFactored(replacement.offsetBits) && (!g->opt.force32BitAddressing || delegatesToFactored(32)));
+    }
     replacement.form = native ? MemoryOpForm::BaseOffsets : MemoryOpForm::Factored;
     MemoryOpKey narrowed = replacement;
     narrowed.offsetBits = 32;
-    llvm::Module *M = callInst->getModule();
     llvm::Function *gatherScatterFunc = GetMemoryOpFunction(M, replacement);
     if (gatherScatterFunc == nullptr || (g->opt.force32BitAddressing && GetMemoryOpFunction(M, narrowed) == nullptr)) {
         // The replacement function this conversion may select is not
