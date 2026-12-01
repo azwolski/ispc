@@ -319,24 +319,27 @@ static llvm::Value *lExtract248Scale(llvm::Value *splatOperand, int splatValue, 
     return LLVMInt32(1);
 }
 
-/** The scale extraction of lExtractOffsetVector248Scale() for the operand of
-    a zext: zext(x * s) is zext(x) * s only if x * s doesn't wrap, so only a
-    nuw shl by 1, 2 or 3 or a nuw multiply by 2, 4 or 8 is looked through,
-    without recursion or a partial scale. InstCombine turns the multiply of an
-    unsigned index by the element size into a shl.
+/** Pulls a scale out of a sign or zero extension only when the multiply or
+    shift cannot wrap in the original width (nsw or nuw, respectively).
+    Only scales of 2, 4 or 8 are extracted, without recursion or a partial scale.
  */
 static llvm::Value *lExtractNoWrapScale(llvm::Value **vec, bool isSigned) {
     llvm::BinaryOperator *bop = llvm::dyn_cast<llvm::BinaryOperator>(*vec);
-    if (bop == nullptr || (isSigned ? !bop->hasNoSignedWrap() : !bop->hasNoUnsignedWrap())) {
+    if (bop == nullptr) {
+        return LLVMInt32(1);
+    }
+    const unsigned opcode = bop->getOpcode();
+    if ((opcode != llvm::Instruction::Shl && opcode != llvm::Instruction::Mul) ||
+        (isSigned ? !bop->hasNoSignedWrap() : !bop->hasNoUnsignedWrap())) {
         return LLVMInt32(1);
     }
     int splat = 0;
-    if (bop->getOpcode() == llvm::Instruction::Shl) {
+    if (opcode == llvm::Instruction::Shl) {
         if (lIsIntegerSplat(bop->getOperand(1), &splat) && splat >= 1 && splat <= 3) {
             *vec = bop->getOperand(0);
             return LLVMInt32(1 << splat);
         }
-    } else if (bop->getOpcode() == llvm::Instruction::Mul) {
+    } else {
         for (int i = 0; i < 2; ++i) {
             if (lIsIntegerSplat(bop->getOperand(i), &splat) && (splat == 2 || splat == 4 || splat == 8)) {
                 *vec = bop->getOperand(1 - i);
@@ -373,15 +376,12 @@ static llvm::Value *lExtractOffsetVector248Scale(llvm::Value **vec, bool checkSi
         } else if (checkSignedWrap && (cast->getOpcode() == llvm::Instruction::SExt ||
                                        (cast->getOpcode() == llvm::Instruction::ZExt && cast->hasNonNeg()))) {
             scale = lExtractNoWrapScale(&castOp, /*isSigned=*/true);
-            if (castOp == cast->getOperand(0)) {
-                return scale;
-            }
         } else {
             // Check the cast target. A zext nneg is handled like a sext.
             scale = lExtractOffsetVector248Scale(&castOp, checkSignedWrap);
         }
-        if (scale == nullptr) {
-            return nullptr;
+        if (scale == nullptr || castOp == cast->getOperand(0)) {
+            return scale;
         }
 
         // make a new cast instruction so that we end up with the right
