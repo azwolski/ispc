@@ -54,6 +54,24 @@ export void signed_wrap_load_i8(uniform int8 r[], uniform int8 p[], uniform int 
     r[programIndex] = p[b + programIndex];
 }
 
+// Varying byte gather/scatter where idx[1] + 1 wraps INT32_MAX + 1 to
+// INT32_MIN under --wrap-signed-int instead of widening to +2147483648.
+export void signed_wrap_gather_i8(uniform int8 r[], uniform int8 p[], uniform int idx[]) {
+    r[programIndex] = p[idx[programIndex] + programIndex];
+}
+
+export void signed_wrap_scatter_i8(uniform int8 p[], uniform int idx[]) {
+    p[idx[programIndex] + programIndex] = (int8)(90 + programIndex);
+}
+
+// Without --wrap-signed-int, both (v1 - 5) and v0 + (v1 - 5) are in signed
+// 32-bit range for v0 = INT32_MAX, v1 = 1, yet reassociating (v0 + v1) - 5 in
+// 32 bits before widening wraps v0 + v1 to INT32_MIN.
+export void signed_reassoc_gather_i8(uniform int8 r[], uniform int8 p[], uniform int v0[], uniform int v1[]) {
+    int inner = v1[programIndex] - 5;
+    r[programIndex] = p[v0[programIndex] + inner];
+}
+
 // p[idx - 1] with a signed idx: (idx - 1) * 4 fits in 32 bits, idx * 4 doesn't.
 export void minus1_gather(uniform float r[], uniform float p[], uniform int idx[]) {
     r[programIndex] = p[idx[programIndex] - 1];
@@ -172,6 +190,44 @@ static int c_signed_wrap_load_i8(void) {
     return ok;
 }
 
+static int c_signed_wrap_gather_i8(void) {
+    int8_t *p = (int8_t *)P, r[64];
+    int idx[64], ok = 1;
+    for (int j = 0; j < W; j++) {
+        idx[j] = j == 1 ? INT_MAX : j * 3;
+        p[signed_wrap_index(idx[j], j)] = (int8_t)(65 + j);
+    }
+    signed_wrap_gather_i8(r, p, idx);
+    for (int j = 0; j < W; j++)
+        ok &= r[j] == 65 + j;
+    return ok;
+}
+
+static int c_signed_wrap_scatter_i8(void) {
+    int8_t *p = (int8_t *)P;
+    int idx[64], ok = 1;
+    for (int j = 0; j < W; j++)
+        idx[j] = j == 1 ? INT_MAX : j * 3;
+    signed_wrap_scatter_i8(p, idx);
+    for (int j = 0; j < W; j++)
+        ok &= p[signed_wrap_index(idx[j], j)] == 90 + j;
+    return ok;
+}
+
+static int c_signed_reassoc_gather_i8(void) {
+    int8_t *p = (int8_t *)P, r[64];
+    int v0[64], v1[64], ok = 1;
+    for (int j = 0; j < W; j++) {
+        v0[j] = INT_MAX - j;
+        v1[j] = 1;
+        p[(int64_t)v0[j] + (v1[j] - 5)] = (int8_t)(35 + j);
+    }
+    signed_reassoc_gather_i8(r, p, v0, v1);
+    for (int j = 0; j < W; j++)
+        ok &= r[j] == 35 + j;
+    return ok;
+}
+
 static int c_minus1_gather(void) {
     float *p = (float *)P, r[64];
     int idx[64], ok = 1;
@@ -233,6 +289,9 @@ static const struct {
     {"wrap_store_i8", c_wrap_store_i8},
     {"foreach_wrap_load_i8", c_foreach_wrap_load_i8},
     {"signed_wrap_load_i8", c_signed_wrap_load_i8},
+    {"signed_wrap_gather_i8", c_signed_wrap_gather_i8},
+    {"signed_wrap_scatter_i8", c_signed_wrap_scatter_i8},
+    {"signed_reassoc_gather_i8", c_signed_reassoc_gather_i8},
     {"minus1_gather", c_minus1_gather},
     {"minus1_scatter", c_minus1_scatter},
     {"struct_member", c_struct_member},

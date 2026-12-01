@@ -41,6 +41,31 @@ static bool lSplitIsNUW(llvm::Value *vec) {
     }
 }
 
+/** Splits a single non-wrapping signed add (or disjoint or) of a varying
+    vector and a constant vector without recursing into either operand, so
+    signed terms are never reassociated in 32-bit arithmetic. */
+static bool lSplitSignedConstAdd(llvm::Value *vec, llvm::Value **constPart, llvm::Value **varPart) {
+    if (llvm::isa<llvm::ConstantVector, llvm::ConstantDataVector, llvm::ConstantAggregateZero>(vec)) {
+        *constPart = vec;
+        *varPart = nullptr;
+        return true;
+    }
+    llvm::BinaryOperator *bop = llvm::dyn_cast<llvm::BinaryOperator>(vec);
+    if (bop == nullptr ||
+        (!IsOrEquivalentToAdd(bop) && !(bop->getOpcode() == llvm::Instruction::Add && bop->hasNoSignedWrap()))) {
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        llvm::Value *op = bop->getOperand(i);
+        if (llvm::isa<llvm::ConstantVector, llvm::ConstantDataVector, llvm::ConstantAggregateZero>(op)) {
+            *constPart = op;
+            *varPart = bop->getOperand(1 - i);
+            return true;
+        }
+    }
+    return false;
+}
+
 /** Given a vector expression in vec, separate it into a compile-time
     constant component and a variable component, returning the two parts in
     *constOffset and *variableOffset.  (It should be the case that the sum
@@ -54,7 +79,7 @@ static bool lSplitIsNUW(llvm::Value *vec) {
     components, the corresponding return value may be set to nullptr.
  */
 static void lExtractConstantOffset(llvm::Value *vec, llvm::Value **constOffset, llvm::Value **variableOffset,
-                                   llvm::Instruction *insertBefore) {
+                                   llvm::Instruction *insertBefore, bool checkSignedWrap = false) {
     if (llvm::isa<llvm::ConstantVector>(vec) || llvm::isa<llvm::ConstantDataVector>(vec) ||
         llvm::isa<llvm::ConstantAggregateZero>(vec)) {
         *constOffset = vec;
@@ -69,8 +94,7 @@ static void lExtractConstantOffset(llvm::Value *vec, llvm::Value **constOffset, 
             if (cast->hasNonNeg()) {
                 // InstCombine turns a sext of a value that is known to be
                 // non-negative into a zext nneg. One of the parts may still be
-                // negative, so the parts are sign extended, assuming like for
-                // a sext that the add doesn't wrap as a signed value.
+                // negative, so the parts are sign extended.
                 opcode = llvm::Instruction::SExt;
             } else if (!lSplitIsNUW(cast->getOperand(0))) {
                 // zext(c + v) is zext(c) + zext(v) only if c + v doesn't wrap.
@@ -81,9 +105,20 @@ static void lExtractConstantOffset(llvm::Value *vec, llvm::Value **constOffset, 
             }
         }
 
-        // Check the cast target.
+        // Check the cast target. For narrow signed offsets, zext nneg with nuw
+        // keeps every part in [0, INT32_MAX]; otherwise only a single nsw add
+        // of a constant is split so wrapping 32-bit adds stay per lane.
         llvm::Value *co = nullptr, *vo = nullptr;
-        lExtractConstantOffset(cast->getOperand(0), &co, &vo, insertBefore);
+        if (checkSignedWrap && opcode == llvm::Instruction::SExt &&
+            !(cast->getOpcode() == llvm::Instruction::ZExt && lSplitIsNUW(cast->getOperand(0)))) {
+            if (!lSplitSignedConstAdd(cast->getOperand(0), &co, &vo)) {
+                *constOffset = nullptr;
+                *variableOffset = vec;
+                return;
+            }
+        } else {
+            lExtractConstantOffset(cast->getOperand(0), &co, &vo, insertBefore, checkSignedWrap);
+        }
 
         // make new cast instructions for the two parts
         if (co == nullptr) {
@@ -108,8 +143,8 @@ static void lExtractConstantOffset(llvm::Value *vec, llvm::Value **constOffset, 
         llvm::Value *c0 = nullptr, *v0 = nullptr, *c1 = nullptr, *v1 = nullptr;
 
         if ((bop->getOpcode() == llvm::Instruction::Add) || IsOrEquivalentToAdd(bop)) {
-            lExtractConstantOffset(op0, &c0, &v0, insertBefore);
-            lExtractConstantOffset(op1, &c1, &v1, insertBefore);
+            lExtractConstantOffset(op0, &c0, &v0, insertBefore, checkSignedWrap);
+            lExtractConstantOffset(op1, &c1, &v1, insertBefore, checkSignedWrap);
 
             if (c0 == nullptr || llvm::isa<llvm::ConstantAggregateZero>(c0)) {
                 *constOffset = c1;
@@ -132,8 +167,8 @@ static void lExtractConstantOffset(llvm::Value *vec, llvm::Value **constOffset, 
             }
             return;
         } else if (bop->getOpcode() == llvm::Instruction::Shl) {
-            lExtractConstantOffset(op0, &c0, &v0, insertBefore);
-            lExtractConstantOffset(op1, &c1, &v1, insertBefore);
+            lExtractConstantOffset(op0, &c0, &v0, insertBefore, checkSignedWrap);
+            lExtractConstantOffset(op1, &c1, &v1, insertBefore, checkSignedWrap);
 
             // Given the product of constant and variable terms, we have:
             // (c0 + v0) * (2^(c1 + v1))  = c0 * 2^c1 * 2^v1 + v0 * 2^c1 * 2^v1
@@ -170,8 +205,8 @@ static void lExtractConstantOffset(llvm::Value *vec, llvm::Value **constOffset, 
             }
             return;
         } else if (bop->getOpcode() == llvm::Instruction::Mul) {
-            lExtractConstantOffset(op0, &c0, &v0, insertBefore);
-            lExtractConstantOffset(op1, &c1, &v1, insertBefore);
+            lExtractConstantOffset(op0, &c0, &v0, insertBefore, checkSignedWrap);
+            lExtractConstantOffset(op1, &c1, &v1, insertBefore, checkSignedWrap);
 
             // Given the product of constant and variable terms, we have:
             // (c0 + v0) * (c1 + v1) == (c0 c1) + (v0 c1 + c0 v1 + v0 v1)
@@ -284,24 +319,27 @@ static llvm::Value *lExtract248Scale(llvm::Value *splatOperand, int splatValue, 
     return LLVMInt32(1);
 }
 
-/** The scale extraction of lExtractOffsetVector248Scale() for the operand of
-    a zext: zext(x * s) is zext(x) * s only if x * s doesn't wrap, so only a
-    nuw shl by 1, 2 or 3 or a nuw multiply by 2, 4 or 8 is looked through,
-    without recursion or a partial scale. InstCombine turns the multiply of an
-    unsigned index by the element size into a shl.
+/** Pulls a scale out of a sign or zero extension only when the multiply or
+    shift cannot wrap in the original width (nsw or nuw, respectively).
+    Only scales of 2, 4 or 8 are extracted, without recursion or a partial scale.
  */
-static llvm::Value *lExtractNUWScale(llvm::Value **vec) {
+static llvm::Value *lExtractNoWrapScale(llvm::Value **vec, bool isSigned) {
     llvm::BinaryOperator *bop = llvm::dyn_cast<llvm::BinaryOperator>(*vec);
     if (bop == nullptr) {
         return LLVMInt32(1);
     }
+    const unsigned opcode = bop->getOpcode();
+    if ((opcode != llvm::Instruction::Shl && opcode != llvm::Instruction::Mul) ||
+        (isSigned ? !bop->hasNoSignedWrap() : !bop->hasNoUnsignedWrap())) {
+        return LLVMInt32(1);
+    }
     int splat = 0;
-    if (bop->getOpcode() == llvm::Instruction::Shl) {
-        if (bop->hasNoUnsignedWrap() && lIsIntegerSplat(bop->getOperand(1), &splat) && splat >= 1 && splat <= 3) {
+    if (opcode == llvm::Instruction::Shl) {
+        if (lIsIntegerSplat(bop->getOperand(1), &splat) && splat >= 1 && splat <= 3) {
             *vec = bop->getOperand(0);
             return LLVMInt32(1 << splat);
         }
-    } else if (bop->getOpcode() == llvm::Instruction::Mul && bop->hasNoUnsignedWrap()) {
+    } else {
         for (int i = 0; i < 2; ++i) {
             if (lIsIntegerSplat(bop->getOperand(i), &splat) && (splat == 2 || splat == 4 || splat == 8)) {
                 *vec = bop->getOperand(1 - i);
@@ -327,20 +365,23 @@ static llvm::Value *lExtractNUWScale(llvm::Value **vec) {
     8x to one of two registers being added together for an addressing
     calculation.
  */
-static llvm::Value *lExtractOffsetVector248Scale(llvm::Value **vec) {
+static llvm::Value *lExtractOffsetVector248Scale(llvm::Value **vec, bool checkSignedWrap = false) {
     llvm::CastInst *cast = llvm::dyn_cast<llvm::CastInst>(*vec);
     if (cast != nullptr) {
         llvm::Value *castOp = cast->getOperand(0);
         llvm::Value *scale = nullptr;
         if (cast->getOpcode() == llvm::Instruction::ZExt && !cast->hasNonNeg()) {
             // zext(x * s) is zext(x) * s only if x * s doesn't wrap.
-            scale = lExtractNUWScale(&castOp);
+            scale = lExtractNoWrapScale(&castOp, /*isSigned=*/false);
+        } else if (checkSignedWrap && (cast->getOpcode() == llvm::Instruction::SExt ||
+                                       (cast->getOpcode() == llvm::Instruction::ZExt && cast->hasNonNeg()))) {
+            scale = lExtractNoWrapScale(&castOp, /*isSigned=*/true);
         } else {
             // Check the cast target. A zext nneg is handled like a sext.
-            scale = lExtractOffsetVector248Scale(&castOp);
+            scale = lExtractOffsetVector248Scale(&castOp, checkSignedWrap);
         }
-        if (scale == nullptr) {
-            return nullptr;
+        if (scale == nullptr || castOp == cast->getOperand(0)) {
+            return scale;
         }
 
         // make a new cast instruction so that we end up with the right
@@ -366,13 +407,13 @@ static llvm::Value *lExtractOffsetVector248Scale(llvm::Value **vec) {
     if ((bop->getOpcode() == llvm::Instruction::Add) || IsOrEquivalentToAdd(bop)) {
         if (llvm::isa<llvm::ConstantAggregateZero>(op0)) {
             *vec = op1;
-            return lExtractOffsetVector248Scale(vec);
+            return lExtractOffsetVector248Scale(vec, checkSignedWrap);
         } else if (llvm::isa<llvm::ConstantAggregateZero>(op1)) {
             *vec = op0;
-            return lExtractOffsetVector248Scale(vec);
+            return lExtractOffsetVector248Scale(vec, checkSignedWrap);
         } else {
-            llvm::Value *s0 = lExtractOffsetVector248Scale(&op0);
-            llvm::Value *s1 = lExtractOffsetVector248Scale(&op1);
+            llvm::Value *s0 = lExtractOffsetVector248Scale(&op0, checkSignedWrap);
+            llvm::Value *s1 = lExtractOffsetVector248Scale(&op1, checkSignedWrap);
             if (s0 == s1) {
                 *vec = llvm::BinaryOperator::Create(llvm::Instruction::Add, op0, op1, "new_add",
                                                     ISPC_INSERTION_POINT_INSTRUCTION(bop));
@@ -620,9 +661,14 @@ static std::optional<MemoryPlan> lPlanBasedForm(const MemoryAccess &access) {
         // passed as a separate parameter to the gather/scatter functions,
         // which in turn allows their implementations to end up emitting
         // x86 instructions with constant offsets encoded in them.
+        // Sub-32-bit accesses require nsw proof before moving 32-bit signed
+        // offsets or scales into 64-bit factored addressing (wider accesses
+        // scale by 4/8 in 32 bits where InstCombine strips nsw; see
+        // address-gap-minus-const.ispc).
+        const bool checkSignedWrap = access.elementBytes() < 4;
         llvm::Value *constOffset = nullptr;
         llvm::Value *variableOffset = nullptr;
-        lExtractConstantOffset(offsetVector, &constOffset, &variableOffset, callInst);
+        lExtractConstantOffset(offsetVector, &constOffset, &variableOffset, callInst, checkSignedWrap);
         if (constOffset == nullptr) {
             constOffset = LLVMIntAsType(0, offsetVector->getType());
         }
@@ -634,7 +680,7 @@ static std::optional<MemoryPlan> lPlanBasedForm(const MemoryAccess &access) {
         // extract that scale factor and rewrite variableOffset to remove
         // it.  (This also is pulled out so that we can match the scales by
         // 2/4/8 offered by x86 addressing operators.)
-        llvm::Value *offsetScale = lExtractOffsetVector248Scale(&variableOffset);
+        llvm::Value *offsetScale = lExtractOffsetVector248Scale(&variableOffset, checkSignedWrap);
 
         // If we're doing 32-bit addressing on a 64-bit target, here we
         // will see if we can call one of the 32-bit variants of the pseudo
@@ -677,10 +723,20 @@ static std::optional<MemoryPlan> lPlanMoreConst(const MemoryAccess &access) {
         return std::nullopt;
     }
 
-    // Try to decompose the old variable offset
+    // Try to decompose the old variable offset. For 32-bit factored calls,
+    // __gather_elt32_* sign-extends offsets and delta to 64 bits before adding
+    // them, so narrow accesses must only split a single nsw add whose scaled
+    // constant delta still fits in signed 32 bits.
+    const bool checkSignedWrap = access.elementBytes() < 4;
     llvm::Value *constOffset = nullptr;
     llvm::Value *variableOffset = nullptr;
-    lExtractConstantOffset(origVariableOffset, &constOffset, &variableOffset, callInst);
+    if (checkSignedWrap && origVariableOffset->getType() == LLVMTypes::Int32VectorType) {
+        if (!lSplitSignedConstAdd(origVariableOffset, &constOffset, &variableOffset)) {
+            return std::nullopt;
+        }
+    } else {
+        lExtractConstantOffset(origVariableOffset, &constOffset, &variableOffset, callInst, checkSignedWrap);
+    }
 
     // No luck
     if (constOffset == nullptr) {
@@ -696,6 +752,29 @@ static std::optional<MemoryPlan> lPlanMoreConst(const MemoryAccess &access) {
     // 2/4/8 scale for the variable offset, if present.
     llvm::ConstantInt *varScale = llvm::dyn_cast<llvm::ConstantInt>(access.scale());
     Assert(varScale != nullptr);
+
+    if (checkSignedWrap && origVariableOffset->getType() == LLVMTypes::Int32VectorType) {
+        const llvm::DataLayout &DL = callInst->getModule()->getDataLayout();
+        llvm::Value *deltaVal = access.delta();
+        if (auto *inst = llvm::dyn_cast<llvm::Instruction>(deltaVal);
+            inst != nullptr && !inst->hasPoisonGeneratingFlags()) {
+            if (llvm::Constant *c = llvm::ConstantFoldInstruction(inst, DL)) {
+                deltaVal = c;
+            }
+        }
+        int nElts = 0;
+        int64_t cElts[ISPC_MAX_NVEC], dElts[ISPC_MAX_NVEC];
+        if (!LLVMExtractVectorInts(constOffset, cElts, &nElts) || !LLVMExtractVectorInts(deltaVal, dElts, &nElts)) {
+            return std::nullopt;
+        }
+        int64_t s = varScale->getSExtValue();
+        for (int i = 0; i < nElts; ++i) {
+            int64_t sum = (int64_t)(int32_t)cElts[i] * s + (int32_t)dElts[i];
+            if ((int32_t)sum != sum) {
+                return std::nullopt;
+            }
+        }
+    }
 
     llvm::Value *scaleSmear = nullptr;
     if (origVariableOffset->getType() == LLVMTypes::Int64VectorType) {
@@ -879,26 +958,36 @@ static bool lZExtOperandMayWrap(llvm::Value *x) {
     followed, as LLVMVectorIsLinear() does. Past a depth of 8, a zext is
     assumed.
  */
-static bool lHasWrappingZExt(llvm::Value *vec, llvm::SmallPtrSetImpl<llvm::Value *> &visited, int depth = 0) {
+static bool lHasWrappingZExt(llvm::Value *vec, llvm::SmallPtrSetImpl<llvm::Value *> &visited,
+                             bool checkSignedWrap = false, int depth = 0) {
     if (depth > 8) {
         return true;
     }
     if (llvm::CastInst *cast = llvm::dyn_cast<llvm::CastInst>(vec)) {
+        llvm::Value *op = cast->getOperand(0);
         if (cast->getOpcode() == llvm::Instruction::ZExt && !cast->hasNonNeg()) {
-            return lZExtOperandMayWrap(cast->getOperand(0));
+            return lZExtOperandMayWrap(op);
         }
-        return lHasWrappingZExt(cast->getOperand(0), visited, depth + 1);
+        if (checkSignedWrap &&
+            (cast->getOpcode() == llvm::Instruction::SExt || cast->getOpcode() == llvm::Instruction::ZExt)) {
+            llvm::Value *co = nullptr, *vo = nullptr;
+            if (!lIsUniformVector(op) &&
+                (!lSplitSignedConstAdd(op, &co, &vo) || (vo != nullptr && !lIsUniformVector(vo)))) {
+                return true;
+            }
+        }
+        return lHasWrappingZExt(op, visited, checkSignedWrap, depth + 1);
     }
     if (llvm::BinaryOperator *bop = llvm::dyn_cast<llvm::BinaryOperator>(vec)) {
-        return lHasWrappingZExt(bop->getOperand(0), visited, depth + 1) ||
-               lHasWrappingZExt(bop->getOperand(1), visited, depth + 1);
+        return lHasWrappingZExt(bop->getOperand(0), visited, checkSignedWrap, depth + 1) ||
+               lHasWrappingZExt(bop->getOperand(1), visited, checkSignedWrap, depth + 1);
     }
     if (llvm::PHINode *phi = llvm::dyn_cast<llvm::PHINode>(vec)) {
         if (!visited.insert(phi).second) {
             return false;
         }
         for (llvm::Value *incoming : phi->incoming_values()) {
-            if (lHasWrappingZExt(incoming, visited, depth + 1)) {
+            if (lHasWrappingZExt(incoming, visited, checkSignedWrap, depth + 1)) {
                 return true;
             }
         }
@@ -1113,8 +1202,8 @@ static std::optional<MemoryPlan> lPlanLoadStore(const MemoryAccess &access) {
             // from lane 0, unless lanes that are off may have offsets that
             // wrapped: then it is computed from the first lane that is on.
             llvm::SmallPtrSet<llvm::Value *, 4> visited;
-            bool fromOnLane =
-                GetMaskStatusFromValue(mask) != MaskStatus::all_on && lHasWrappingZExt(fullOffsets, visited);
+            bool fromOnLane = GetMaskStatusFromValue(mask) != MaskStatus::all_on &&
+                              lHasWrappingZExt(fullOffsets, visited, /*checkSignedWrap=*/access.elementBytes() < 4);
             MemoryPlan plan = makePlan(isGather ? PlanShape::Load : PlanShape::Store);
             plan.pointer = fromOnLane ? PlanPointer::FirstOnLane : PlanPointer::Lane0;
             plan.stride = fromOnLane ? step : 0;
