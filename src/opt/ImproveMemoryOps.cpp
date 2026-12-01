@@ -595,9 +595,15 @@ static std::optional<MemoryPlan> lPlanBasedForm(const MemoryAccess &access) {
     llvm::CallInst *callInst = access.call;
     const bool isGather = access.kind() == MemoryOpKind::Gather;
     // The target's preference selects the base-offsets form, or the factored
-    // form that the emulated implementations take; the offset width stays
+    // form that the emulated implementations take; CPU targets only have
+    // native gather/scatter instructions for 32-bit and 64-bit elements, so
+    // narrower accesses use the factored form directly. The offset width stays
     // that of the addresses unless the offsets are narrowed below.
-    const bool native = isGather ? g->target->useGather() : g->target->useScatter();
+    bool hasNativeElement = access.elementBytes() >= 4;
+#ifdef ISPC_XE_ENABLED
+    hasNativeElement |= g->target->isXeTarget();
+#endif
+    const bool native = hasNativeElement && (isGather ? g->target->useGather() : g->target->useScatter());
     MemoryOpKey replacement = access.op->key;
     replacement.form = native ? MemoryOpForm::BaseOffsets : MemoryOpForm::Factored;
     MemoryOpKey narrowed = replacement;
