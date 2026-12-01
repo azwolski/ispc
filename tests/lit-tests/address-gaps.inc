@@ -54,6 +54,13 @@ export void signed_wrap_load_i8(uniform int8 r[], uniform int8 p[], uniform int 
     r[programIndex] = p[b + programIndex];
 }
 
+// Unlike signed_wrap_load_i8, these addresses are not a contiguous sequence.
+export void signed_wrap_gather_scatter_i8(uniform int8 r[], uniform int8 p[], uniform int idx[]) {
+    int offset = idx[programIndex] + programIndex;
+    r[programIndex] = p[offset];
+    p[offset] = (int8)(70 + programIndex);
+}
+
 // p[idx - 1] with a signed idx: (idx - 1) * 4 fits in 32 bits, idx * 4 doesn't.
 export void minus1_gather(uniform float r[], uniform float p[], uniform int idx[]) {
     r[programIndex] = p[idx[programIndex] - 1];
@@ -172,6 +179,20 @@ static int c_signed_wrap_load_i8(void) {
     return ok;
 }
 
+static int c_signed_wrap_gather_scatter_i8(void) {
+    int8_t *p = (int8_t *)P, r[64];
+    int idx[64], ok = 1;
+    for (int j = 0; j < W; j++) {
+        idx[j] = j == 1 ? INT_MAX : 3 * j;
+        p[signed_wrap_index(idx[j], j)] = (int8_t)(50 + j);
+    }
+    p[2 * GB] = -1;
+    signed_wrap_gather_scatter_i8(r, p, idx);
+    for (int j = 0; j < W; j++)
+        ok &= r[j] == 50 + j && p[signed_wrap_index(idx[j], j)] == 70 + j;
+    return ok && p[2 * GB] == -1;
+}
+
 static int c_minus1_gather(void) {
     float *p = (float *)P, r[64];
     int idx[64], ok = 1;
@@ -233,6 +254,7 @@ static const struct {
     {"wrap_store_i8", c_wrap_store_i8},
     {"foreach_wrap_load_i8", c_foreach_wrap_load_i8},
     {"signed_wrap_load_i8", c_signed_wrap_load_i8},
+    {"signed_wrap_gather_scatter_i8", c_signed_wrap_gather_scatter_i8},
     {"minus1_gather", c_minus1_gather},
     {"minus1_scatter", c_minus1_scatter},
     {"struct_member", c_struct_member},

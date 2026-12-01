@@ -4,20 +4,18 @@
 ; extension of x, introducing poison for a defined active-lane address.
 ; This is independent of constant splitting (address-gap-nneg-split.ll).
 ;
-; RUN: %{ispc-opt} --target=avx2-i32x8 --passes=improve-memory-ops %s -o - | FileCheck %s
+; RUN: %{ispc-opt} --target=avx2-i32x8 --addressing=64 --passes=improve-memory-ops %s -o - | FileCheck %s
 ; REQUIRES: X86_ENABLED
-; XFAIL: *
 
 declare <8 x float> @__pseudo_gather64_float(<8 x i64>, <8 x i32>)
 declare <8 x float> @__pseudo_gather_base_offsets64_float(ptr, i32, <8 x i64>, <8 x i32>)
 declare <8 x float> @__pseudo_gather_base_offsets32_float(ptr, i32, <8 x i32>, <8 x i32>)
 declare <8 x float> @__masked_load_float(ptr, <8 x i32>)
 
-; The index may be narrowed after the multiply because its result is nneg;
-; it must still include the wrapping multiply, with hardware scale 1.
+; The call must use the widened product, with hardware scale 1.
 ; CHECK-LABEL: define <8 x float> @nneg_product(
 ; CHECK-NOT: zext nneg <8 x i32> %x to <8 x i64>
-; CHECK: call <8 x float> @__pseudo_gather_base_offsets{{32|64}}_float(ptr {{[^,]+}}, i32 1,
+; CHECK: call <8 x float> @__pseudo_gather_base_offsets64_float(ptr {{[^,]+}}, i32 1, <8 x i64> %off,
 ; CHECK-NOT: zext nneg <8 x i32> %x to <8 x i64>
 ; CHECK: ret
 define <8 x float> @nneg_product(ptr %base, <8 x i32> %x, <8 x i32> %mask) {

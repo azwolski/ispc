@@ -13,10 +13,9 @@
 // frontend's id of the access (the first access emitted in linear) and the
 // next step. No pass rewrites the masked load
 // (--implicit-check-not): the function's mask isn't known.
-// FACT:      memory-plan: ImproveMemoryOps@[[STAGE:[0-9]+]] [[LIN:linear___[^ ]*]] [[POS:[^ ]*dump-memory-plans.ispc:]][[@LINE+10]]:[[COL:[0-9]+]] [[LIN]]:1#0 __pseudo_gather64_float -> gs-to-based: based __pseudo_gather_factored_base_offsets32_float scale=1 offsets=i32 delta=expr
-// FACT-NEXT: memory-plan: ImproveMemoryOps@[[STAGE]] [[LIN]] [[POS]][[@LINE+9]]:[[COL]] [[LIN]]:1#1 __pseudo_gather_factored_base_offsets32_float -> more-const: based __pseudo_gather_factored_base_offsets32_float scale=1 offsets=i32 delta=expr
-// FACT-NEXT: memory-plan: ImproveMemoryOps@[[STAGE]] [[LIN]] [[POS]][[@LINE+8]]:[[COL]] [[LIN]]:1#2 __pseudo_gather_factored_base_offsets32_float -> gs-to-load-store: load __masked_load_float offsets=i32 pointer=lane0
-// FACT-NEXT: memory-plan: ImproveMemoryOps@[[STAGE]] [[LIN]] [[POS]][[@LINE+7]]:[[COL]] [[LIN]]:1#3 __masked_load_float -> keep
+// FACT:      memory-plan: ImproveMemoryOps@[[STAGE:[0-9]+]] [[LIN:linear___[^ ]*]] [[POS:[^ ]*dump-memory-plans.ispc:]][[@LINE+9]]:[[COL:[0-9]+]] [[LIN]]:1#0 __pseudo_gather64_float -> gs-to-based: based __pseudo_gather_factored_base_offsets32_float scale=1 offsets=i32 delta=expr
+// FACT-NEXT: memory-plan: ImproveMemoryOps@[[STAGE]] [[LIN]] [[POS]][[@LINE+8]]:[[COL]] [[LIN]]:1#1 __pseudo_gather_factored_base_offsets32_float -> gs-to-load-store: load __masked_load_float offsets=i32 pointer=lane0
+// FACT-NEXT: memory-plan: ImproveMemoryOps@[[STAGE]] [[LIN]] [[POS]][[@LINE+7]]:[[COL]] [[LIN]]:1#2 __masked_load_float -> keep
 // NAT:       memory-plan: ImproveMemoryOps@[[STAGE:[0-9]+]] [[LIN:linear___[^ ]*]] [[POS:[^ ]*dump-memory-plans.ispc:]][[@LINE+6]]:[[COL:[0-9]+]] [[LIN]]:1#0 __pseudo_gather64_float -> gs-to-based: based __pseudo_gather_base_offsets32_float scale=1 offsets=i32{{$}}
 // NAT-NEXT:  memory-plan: ImproveMemoryOps@[[STAGE]] [[LIN]] [[POS]][[@LINE+5]]:[[COL]] [[LIN]]:1#1 __pseudo_gather_base_offsets32_float -> gs-to-load-store: load __masked_load_float offsets=i32 pointer=lane0
 // NAT-NEXT:  memory-plan: ImproveMemoryOps@[[STAGE]] [[LIN]] [[POS]][[@LINE+4]]:[[COL]] [[LIN]]:1#2 __masked_load_float -> keep
@@ -54,9 +53,9 @@ float indexed(uniform float a[], int i) { return a[i]; }
 // of the gathers for the all on and the mixed mask and drops their ids and
 // positions, so the first run of ImproveMemoryOps gives them the ids
 // <function>@<stage>:<n> and <function>@<stage>:<n+1>.
-// FACT:      memory-plan: GatherCoalesce@{{[0-9]+}} [[AOS:aos___[^ ]*]] {{[^ ]+}} [[AOS]]@[[ST:[0-9]+]]:[[#G1:]]#0 __pseudo_gather_factored_base_offsets32_float -> coalesce: gathers=2
+// FACT:      memory-plan: GatherCoalesce@{{[0-9]+}} [[AOS:aos___[^ ]*]] {{[^ ]+}} [[AOS]]@[[ST:[0-9]+]]:[[#G1:]]#0 __pseudo_gather_factored_base_offsets64_float -> coalesce: gathers=2
 // FACT-SAME: others=[[AOS]]@[[ST]]:[[#G1+1]]@{{[^ ]+}} element=4 lanes=0,2,4,6|1,3,5,7 loads=0:8
-float aos(uniform float a[], uniform int u) {
+float aos(uniform float a[], uniform uint16 u) {
     float r;
     unmasked { r = a[u * 8 + 2 * programIndex] + a[u * 8 + 2 * programIndex + 1]; }
     return r;
