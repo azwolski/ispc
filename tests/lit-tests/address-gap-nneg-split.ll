@@ -30,3 +30,20 @@ define <4 x i8> @nneg_sum(ptr %base, <4 x i32> %x, <4 x i32> %mask) {
   %v = call <4 x i8> @__pseudo_gather64_i8(<4 x i64> %addresses, <4 x i32> %mask)
   ret <4 x i8> %v
 }
+
+; At a = INT32_MAX, b = 1, both original adds are defined. Regrouping into
+; (a + b) - 5 in i32 would wrap the first sum before it is extended.
+; CHECK-LABEL: define <4 x i8> @signed_reassociation(
+; CHECK: %off = sext <4 x i32> %sum to <4 x i64>
+; CHECK: call <4 x i8> @__pseudo_gather_factored_base_offsets64_i8(ptr {{%[^,]+}}, <4 x i64> %off, i32 1, <4 x i64> zeroinitializer, <4 x i32> %mask)
+define <4 x i8> @signed_reassociation(ptr %base, <4 x i32> %a, <4 x i32> %b, <4 x i32> %mask) {
+  %p = ptrtoint ptr %base to i64
+  %s = insertelement <4 x i64> poison, i64 %p, i32 0
+  %bases = shufflevector <4 x i64> %s, <4 x i64> poison, <4 x i32> zeroinitializer
+  %inner = add nsw <4 x i32> %b, splat (i32 -5)
+  %sum = add nsw <4 x i32> %a, %inner
+  %off = sext <4 x i32> %sum to <4 x i64>
+  %addresses = add <4 x i64> %bases, %off
+  %v = call <4 x i8> @__pseudo_gather64_i8(<4 x i64> %addresses, <4 x i32> %mask)
+  ret <4 x i8> %v
+}

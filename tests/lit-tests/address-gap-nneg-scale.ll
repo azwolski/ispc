@@ -28,3 +28,19 @@ define <8 x float> @nneg_product(ptr %base, <8 x i32> %x, <8 x i32> %mask) {
   %v = call <8 x float> @__pseudo_gather64_float(<8 x i64> %addresses, <8 x i32> %mask)
   ret <8 x float> %v
 }
+
+; The same shift with nsw computes x * 4 exactly where it is defined. The
+; fact that its result is nneg does not need to be tracked on the new cast.
+; CHECK-LABEL: define <8 x float> @signed_shift(
+; CHECK: [[INDEX:%.*]] = sext <8 x i32> %x to <8 x i64>
+; CHECK: call <8 x float> @__pseudo_gather_base_offsets64_float(ptr {{[^,]+}}, i32 4, <8 x i64> [[INDEX]],
+define <8 x float> @signed_shift(ptr %base, <8 x i32> %x, <8 x i32> %mask) {
+  %b = ptrtoint ptr %base to i64
+  %s = insertelement <8 x i64> poison, i64 %b, i32 0
+  %bases = shufflevector <8 x i64> %s, <8 x i64> poison, <8 x i32> zeroinitializer
+  %scaled = shl nsw <8 x i32> %x, splat (i32 2)
+  %off = zext nneg <8 x i32> %scaled to <8 x i64>
+  %addresses = add <8 x i64> %bases, %off
+  %v = call <8 x float> @__pseudo_gather64_float(<8 x i64> %addresses, <8 x i32> %mask)
+  ret <8 x float> %v
+}

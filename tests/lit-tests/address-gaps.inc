@@ -26,6 +26,19 @@ export void signed_store(uniform float p[], uniform int b) {
         p[b + programIndex] = 6.0f;
 }
 
+// Lane 0's byte offset would fall below INT32_MIN, but it does not access p.
+export void signed_masked_load_i16(uniform int16 r[], uniform int16 p[], uniform int b) {
+    int16 v = -1;
+    if (programIndex > 0)
+        v = p[b + programIndex];
+    r[programIndex] = v;
+}
+
+export void signed_masked_store_i16(uniform int16 p[], uniform int b) {
+    if (programIndex > 0)
+        p[b + programIndex] = 90;
+}
+
 // Lane 0 is off. Its index, b - 1, would overflow; the index is only computed
 // for the lanes that are on.
 export void signed_load_i8(uniform int8 r[], uniform int8 p[], uniform int b) {
@@ -59,6 +72,10 @@ export void signed_wrap_gather_scatter_i8(uniform int8 r[], uniform int8 p[], un
     int offset = idx[programIndex] + programIndex;
     r[programIndex] = p[offset];
     p[offset] = (int8)(70 + programIndex);
+}
+
+export void signed_reassoc_gather_i8(uniform int8 r[], uniform int8 p[], uniform int a[], uniform int b[]) {
+    r[programIndex] = p[a[programIndex] + (b[programIndex] - 5)];
 }
 
 // p[idx - 1] with a signed idx: (idx - 1) * 4 fits in 32 bits, idx * 4 doesn't.
@@ -193,6 +210,38 @@ static int c_signed_wrap_gather_scatter_i8(void) {
     return ok && p[2 * GB] == -1;
 }
 
+static int c_signed_masked_i16(void) {
+    int16_t *p = (int16_t *)P, r[64];
+    int b = INT_MIN / 2 - 1;
+    for (int j = 1; j < W; j++) {
+        p[b + j] = (int16_t)(65 + j);
+        p[(int64_t)b + j + 2 * (int64_t)GB] = 0;
+    }
+    signed_masked_load_i16(r, p, b);
+    signed_masked_store_i16(p, b);
+    int ok = r[0] == -1;
+    for (int j = 1; j < W; j++) {
+        ok &= r[j] == 65 + j && p[b + j] == 90;
+        ok &= p[(int64_t)b + j + 2 * (int64_t)GB] == 0;
+    }
+    return ok;
+}
+
+static int c_signed_reassoc_gather_i8(void) {
+    int8_t *p = (int8_t *)P, r[64];
+    int a[64], b[64], ok = 1;
+    for (int j = 0; j < W; j++) {
+        a[j] = INT_MAX - j;
+        b[j] = 1;
+        p[INT_MAX - j - 4] = (int8_t)(35 + j);
+    }
+    // At lane 0, INT_MAX + (1 - 5) is defined, but (INT_MAX + 1) - 5 is not.
+    signed_reassoc_gather_i8(r, p, a, b);
+    for (int j = 0; j < W; j++)
+        ok &= r[j] == 35 + j;
+    return ok;
+}
+
 static int c_minus1_gather(void) {
     float *p = (float *)P, r[64];
     int idx[64], ok = 1;
@@ -255,6 +304,8 @@ static const struct {
     {"foreach_wrap_load_i8", c_foreach_wrap_load_i8},
     {"signed_wrap_load_i8", c_signed_wrap_load_i8},
     {"signed_wrap_gather_scatter_i8", c_signed_wrap_gather_scatter_i8},
+    {"signed_masked_i16", c_signed_masked_i16},
+    {"signed_reassoc_gather_i8", c_signed_reassoc_gather_i8},
     {"minus1_gather", c_minus1_gather},
     {"minus1_scatter", c_minus1_scatter},
     {"struct_member", c_struct_member},
