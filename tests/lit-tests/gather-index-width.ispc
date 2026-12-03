@@ -43,14 +43,12 @@
 // A64-NOT: call {{.*}}@[[GD]](
 G(g_s8, int8)
 
-// Unsigned 8- and 16-bit indices are qword in both modes today: InstCombine
-// turns the offset into `zext nneg`, but native-index narrowing currently
-// accepts sext rather than proving that this zext has the same signed value.
-// TODO(#1581): use dword indices in both modes; the byte offset is below 2^18.
+// The proven scale on the unsigned 8- and 16-bit indices can be extracted
+// before the index is narrowed with --addressing=32.
 // A32-LABEL: @g_u8___
-// A32-NOT: call {{.*}}@[[GD]](
-// A32: call {{.*}}@[[GQ]](
-// A32-NOT: call {{.*}}@[[GD]](
+// A32-NOT: call {{.*}}@[[GQ]](
+// A32: call {{.*}}@[[GD]](
+// A32-NOT: call {{.*}}@[[GQ]](
 // A64-LABEL: @g_u8___
 // A64-NOT: call {{.*}}@[[GD]](
 // A64: call {{.*}}@[[GQ]](
@@ -68,11 +66,10 @@ G(g_u8, uint8)
 // A64-NOT: call {{.*}}@[[GD]](
 G(g_s16, int16)
 
-// TODO(#1581): use dword indices in both modes, as for g_u8.
 // A32-LABEL: @g_u16___
-// A32-NOT: call {{.*}}@[[GD]](
-// A32: call {{.*}}@[[GQ]](
-// A32-NOT: call {{.*}}@[[GD]](
+// A32-NOT: call {{.*}}@[[GQ]](
+// A32: call {{.*}}@[[GD]](
+// A32-NOT: call {{.*}}@[[GQ]](
 // A64-LABEL: @g_u16___
 // A64-NOT: call {{.*}}@[[GD]](
 // A64: call {{.*}}@[[GQ]](
@@ -231,9 +228,9 @@ void big_const(uniform float p[], uniform float r[]) {
 S(s_s8, int8)
 
 // A32-LABEL: @s_u8___
-// SKX32-NOT: call {{.*}}@llvm.x86.avx512.mask.scatter.dps.512(
-// SKX32: call {{.*}}@llvm.x86.avx512.mask.scatter.qps.512(
-// SKX32-NOT: call {{.*}}@llvm.x86.avx512.mask.scatter.dps.512(
+// SKX32-NOT: call {{.*}}@llvm.x86.avx512.mask.scatter.qps.512(
+// SKX32: call {{.*}}@llvm.x86.avx512.mask.scatter.dps.512(
+// SKX32-NOT: call {{.*}}@llvm.x86.avx512.mask.scatter.qps.512(
 // A64-LABEL: @s_u8___
 // SKX64-NOT: call {{.*}}@llvm.x86.avx512.mask.scatter.dps.512(
 // SKX64: call {{.*}}@llvm.x86.avx512.mask.scatter.qps.512(
@@ -251,9 +248,9 @@ S(s_u8, uint8)
 S(s_s16, int16)
 
 // A32-LABEL: @s_u16___
-// SKX32-NOT: call {{.*}}@llvm.x86.avx512.mask.scatter.dps.512(
-// SKX32: call {{.*}}@llvm.x86.avx512.mask.scatter.qps.512(
-// SKX32-NOT: call {{.*}}@llvm.x86.avx512.mask.scatter.dps.512(
+// SKX32-NOT: call {{.*}}@llvm.x86.avx512.mask.scatter.qps.512(
+// SKX32: call {{.*}}@llvm.x86.avx512.mask.scatter.dps.512(
+// SKX32-NOT: call {{.*}}@llvm.x86.avx512.mask.scatter.qps.512(
 // A64-LABEL: @s_u16___
 // SKX64-NOT: call {{.*}}@llvm.x86.avx512.mask.scatter.dps.512(
 // SKX64: call {{.*}}@llvm.x86.avx512.mask.scatter.qps.512(
